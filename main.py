@@ -47,36 +47,24 @@ def get_video_dimensions(file_path: str) -> tuple[int | None, int | None]:
     return None, None
 
 
-def normalize_for_telegram(input_path: str) -> str:
+def fast_remux(input_path: str) -> str:
     base, _ = os.path.splitext(input_path)
-    fixed_path = f"{base}_fixed.mp4"
-
-    # Telefonda en-boy oranı bozulmasını önlemek için SAR=1 ve standart H.264/AAC uyumluluğu sağla
+    out_path = f"{base}_ready.mp4"
     cmd = [
         "ffmpeg",
         "-y",
         "-i",
         input_path,
-        "-vf",
-        "setsar=1",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
+        "-c",
+        "copy",
         "-movflags",
         "+faststart",
-        fixed_path,
+        out_path,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return fixed_path
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0 and os.path.exists(out_path):
+        return out_path
+    return input_path
 
 
 def process_video_sync(url: str, max_duration: int) -> tuple[bool, str]:
@@ -97,7 +85,7 @@ def process_video_sync(url: str, max_duration: int) -> tuple[bool, str]:
         return False, f"Video süresi ({duration // 60} dk) 15 dakika sınırını aşıyor."
 
     dl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
@@ -119,7 +107,7 @@ def process_video_sync(url: str, max_duration: int) -> tuple[bool, str]:
 
 async def run_job(chat_id: int, url: str, max_duration: int):
     raw_path = None
-    final_path = None
+    ready_path = None
     try:
         ok, result = process_video_sync(url, max_duration)
         if not ok:
@@ -127,9 +115,9 @@ async def run_job(chat_id: int, url: str, max_duration: int):
             return
 
         raw_path = result
-        final_path = normalize_for_telegram(raw_path)
+        ready_path = fast_remux(raw_path)
 
-        file_size_mb = os.path.getsize(final_path) / (1024 * 1024)
+        file_size_mb = os.path.getsize(ready_path) / (1024 * 1024)
         if file_size_mb > 50:
             await send_text(
                 chat_id,
@@ -137,7 +125,7 @@ async def run_job(chat_id: int, url: str, max_duration: int):
             )
             return
 
-        width, height = get_video_dimensions(final_path)
+        width, height = get_video_dimensions(ready_path)
         form_data = {
             "chat_id": str(chat_id),
             "supports_streaming": "true",
@@ -147,19 +135,19 @@ async def run_job(chat_id: int, url: str, max_duration: int):
             form_data["height"] = str(height)
 
         async with httpx.AsyncClient(timeout=180) as client:
-            with open(final_path, "rb") as f:
+            with open(ready_path, "rb") as f:
                 resp = await client.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
                     data=form_data,
-                    files={"video": (os.path.basename(final_path), f, "video/mp4")},
+                    files={"video": (os.path.basename(ready_path), f, "video/mp4")},
                 )
         if resp.status_code != 200:
             await send_text(chat_id, f"Video Telegram'a gönderilemedi: {resp.text[:200]}")
 
     except Exception as e:
-        await send_text(chat_id, f"İşlem sırasında hata oluştu: {str(e)[:200]}")
+        await send_text(chat_id, f"Hata: {str(e)[:250]}")
     finally:
-        for p in (raw_path, final_path):
+        for p in {raw_path, ready_path}:
             if p and os.path.exists(p):
                 try:
                     os.remove(p)
