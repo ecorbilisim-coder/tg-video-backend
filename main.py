@@ -117,10 +117,6 @@ def find_downloaded_file(ydl: yt_dlp.YoutubeDL, info: dict, job_id: str) -> str 
 
 
 def process_media_sync(url: str, max_duration: int) -> tuple[bool, str, str]:
-    """
-    Dönüş: (ok, media_type_veya_hata, dosya_yolu)
-    media_type: "image" veya "video"
-    """
     os.makedirs("downloads", exist_ok=True)
     job_id = uuid.uuid4().hex[:10]
     outtmpl = f"downloads/{job_id}.%(ext)s"
@@ -153,8 +149,7 @@ def process_media_sync(url: str, max_duration: int) -> tuple[bool, str, str]:
         return False, "Medya dosyası indirilemedi.", ""
 
     _, ext = os.path.splitext(file_path)
-    ext_lower = ext.lower()
-    if ext_lower in IMAGE_EXTENSIONS:
+    if ext.lower() in IMAGE_EXTENSIONS:
         return True, "image", file_path
 
     return True, "video", file_path
@@ -195,7 +190,6 @@ async def run_job(chat_id: int, url: str, max_duration: int):
                 await send_text(chat_id, f"Görsel Telegram'a gönderilemedi: {resp.text[:200]}")
             return
 
-        # Video akışı
         ready_path = fast_remux(raw_path)
         file_size_mb = os.path.getsize(ready_path) / (1024 * 1024)
         if file_size_mb > 50:
@@ -217,3 +211,37 @@ async def run_job(chat_id: int, url: str, max_duration: int):
         async with httpx.AsyncClient(timeout=180) as client:
             with open(ready_path, "rb") as f:
                 resp = await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
+                    data=form_data,
+                    files={"video": (os.path.basename(ready_path), f, "video/mp4")},
+                )
+        if resp.status_code != 200:
+            await send_text(chat_id, f"Video Telegram'a gönderilemedi: {resp.text[:200]}")
+
+    except Exception as e:
+        await send_text(chat_id, f"Hata: {str(e)[:250]}")
+    finally:
+        for p in {raw_path, ready_path}:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+@app.post("/download-video")
+async def download_video(payload: dict, background_tasks: BackgroundTasks):
+    chat_id = payload.get("chat_id")
+    url = payload.get("url")
+    max_duration = int(payload.get("max_duration_seconds", MAX_DURATION_DEFAULT))
+
+    if not chat_id or not url:
+        return {"ok": False, "error": "chat_id ve url gerekli"}
+
+    background_tasks.add_task(run_job, int(chat_id), str(url), max_duration)
+    return {"ok": True}
+
+
+@app.get("/")
+def health():
+    return {"status": "ok"}
