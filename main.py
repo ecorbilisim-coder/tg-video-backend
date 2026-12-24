@@ -59,7 +59,7 @@ async def send_tg_video(chat_id: int | str, file_path: str, caption: str = "") -
             return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-def build_ydl_opts(out_dir: str, max_duration: int, use_impersonate: bool = True) -> Dict[str, Any]:
+def build_ydl_opts(out_dir: str, max_duration: int, tiktok_fallback: bool = False) -> Dict[str, Any]:
     def duration_filter(info: Dict[str, Any], *, incomplete: bool) -> Optional[str]:
         dur = info.get("duration")
         if dur and dur > max_duration:
@@ -78,32 +78,43 @@ def build_ydl_opts(out_dir: str, max_duration: int, use_impersonate: bool = True
     }
     if YTDLP_PROXY:
         opts["proxy"] = YTDLP_PROXY
-    if use_impersonate:
-        opts["impersonate"] = "chrome"
+    if tiktok_fallback:
+        opts["extractor_args"] = {
+            "tiktok": {
+                "api_hostname": ["api22-normal-c-useast1a.tiktokv.com"],
+            }
+        }
     return opts
 
 
 def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, Any]:
+    is_tiktok = "tiktok.com" in url.lower()
+    attempts = [False, True] if is_tiktok else [False]
+
     info: Optional[Dict[str, Any]] = None
     ydl_used: Optional[yt_dlp.YoutubeDL] = None
+    last_err: Optional[Exception] = None
 
-    for use_imp in (True, False):
-        opts = build_ydl_opts(out_dir, max_duration, use_impersonate=use_imp)
+    for fallback in attempts:
+        opts = build_ydl_opts(out_dir, max_duration, tiktok_fallback=fallback)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 ydl_used = ydl
+            last_err = None
             break
-        except Exception as first_err:
-            err_str = str(first_err)
-            if use_imp and (
-                "impersonate" in err_str
-                or "status code 0" in err_str
-                or isinstance(first_err, TypeError)
+        except yt_dlp.utils.DownloadError as err:
+            last_err = err
+            err_text = str(err)
+            if fallback or (
+                "status code 0" not in err_text
+                and "impersonate" not in err_text
+                and "empty media response" not in err_text
             ):
-                continue
-            raise
+                raise
 
+    if last_err:
+        raise last_err
     if not info or not ydl_used:
         return {"ok": False, "reason": "no_info"}
 
@@ -153,7 +164,7 @@ async def download_video(request: Request) -> JSONResponse:
         parsed = httpx.URL(url)
         host = (parsed.host or "").lower()
         path = parsed.path.rstrip("/")
-        if ("tiktok.com" in host or "vm.tiktok.com" == host or "vt.tiktok.com" == host) and path in (
+        if ("tiktok.com" in host or host in ("vm.tiktok.com", "vt.tiktok.com")) and path in (
             "",
             "/foryou",
             "/following",
