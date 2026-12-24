@@ -16,8 +16,8 @@ MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(2048 * 1024 * 1024)))
 TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 * 1024)))
 
 NO_MEDIA_MESSAGE = (
-    "Bu gönderide indirilebilir bir video bulunamadı. "
-    "Şu an yalnızca açık video bağlantıları destekleniyor; fotoğraf ve karusel gönderiler indirilemiyor."
+    "Bu gönderide indirilebilir bir video bulunamadı veya Instagram erişim vermedi. "
+    "Şu an yalnızca açık video bağlantıları destekleniyor; fotoğraf, karusel ve kısıtlı gönderiler indirilemiyor."
 )
 
 
@@ -154,7 +154,12 @@ async def download_video(request: Request) -> JSONResponse:
     except yt_dlp.utils.DownloadError as e:
         err_text = str(e)
         print(f"[yt-dlp DownloadError] {err_text}")
-        if "No video formats found" in err_text or "Requested format is not available" in err_text:
+        if (
+            "No video formats found" in err_text
+            or "Requested format is not available" in err_text
+            or "empty media response" in err_text
+            or "not granting access" in err_text
+        ):
             await send_tg_message(chat_id, NO_MEDIA_MESSAGE)
             return JSONResponse({"ok": False, "error": "no_video_formats"})
         if "saniyeden uzun" in err_text:
