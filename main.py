@@ -1,534 +1,365 @@
-const DEFAULT_MINITELEGRAM_URL = "https://minitelegram.com/";
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Optional, Tuple
+from urllib.parse import urlparse
 
-const BOT_DESCRIPTION =
-  "Bu bot, herkese açık Instagram video bağlantılarını indirerek Telegram üzerinden video olarak gönderir. Yalnızca Instagram desteklenir; TikTok ve diğer platformlar desteklenmez.";
+import httpx
+import yt_dlp
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
 
-const INSTAGRAM_WARNING =
-  "⚠️ Bu bot yalnızca herkese açık Instagram videolarını destekler. TikTok ve diğer platformlar desteklenmez.";
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("instagram-video-bot")
 
-const JSON_HEADERS = {
-  "Content-Type": "application/json; charset=utf-8"
-};
+app = FastAPI(title="Instagram Video Downloader API", version="1.2.0")
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: JSON_HEADERS
-  });
-}
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+API_SECRET = os.getenv("API_SHARED_SECRET", "").strip()
+COOKIES_TEXT = os.getenv("INSTAGRAM_COOKIES_TEXT", "")
+DOWNLOAD_TIMEOUT = max(30, int(os.getenv("DOWNLOAD_TIMEOUT", "300")))
+MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
 
-function isValidHttpsUrl(raw) {
-  try {
-    const u = new URL(String(raw || "").trim());
-    return u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}" if BOT_TOKEN else ""
+JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
-function resolveMiniTelegramUrl(env) {
-  const raw = String(env.MINITELEGRAM_URL || "").trim();
-  if (!raw) return DEFAULT_MINITELEGRAM_URL;
-  return isValidHttpsUrl(raw) ? raw : "";
-}
+ALLOWED_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
+ALLOWED_PATH_RE = re.compile(r"^/(reel|reels|p|tv)/", re.IGNORECASE)
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 
-function buildQuotaKeyboard(env, userId, includeQuotaActions = false) {
-  const rows = [];
-  const miniUrl = resolveMiniTelegramUrl(env);
 
-  if (includeQuotaActions) {
-    const actionRow = [];
-    const blockId = String(env.ADSGRAM_BLOCK_ID || "").trim();
+class DownloadRequest(BaseModel):
+    url: str = Field(min_length=10, max_length=2048)
+    chat_id: int
 
-    if (blockId && miniUrl) {
-      const sep = miniUrl.includes("?") ? "&" : "?";
-      actionRow.push({
-        text: "📺 Reklam İzle (+1 Hak)",
-        url: `${miniUrl}${sep}uid=${encodeURIComponent(String(userId))}&block=${encodeURIComponent(blockId)}`
-      });
-    }
 
-    const starsPrice = Math.max(1, Number.parseInt(env.STAR_SUB_PRICE || "50", 10) || 50);
-    actionRow.push({
-      text: `⭐ Abone Ol (${starsPrice} Stars)`,
-      callback_data: "sub:buy"
-    });
+def validate_instagram_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
 
-    rows.push(actionRow);
-  }
+    if parsed.scheme != "https":
+        raise ValueError("Yalnızca HTTPS Instagram bağlantıları desteklenir.")
+    if parsed.username or parsed.password:
+        raise ValueError("Bağlantıda kimlik bilgisi bulunamaz.")
+    if parsed.port not in (None, 443):
+        raise ValueError("Geçersiz bağlantı noktası.")
 
-  if (miniUrl) {
-    rows.push([{ text: "MiniTelegram'da Görüntüle", url: miniUrl }]);
-  }
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ValueError("Yalnızca herkese açık Instagram bağlantıları desteklenir.")
 
-  return rows.length ? { inline_keyboard: rows } : undefined;
-}
+    if not ALLOWED_PATH_RE.match(parsed.path or ""):
+        raise ValueError("Desteklenmeyen Instagram içeriği.")
 
-function buildRenderDownloadUrl(env) {
-  const raw = String(env.RENDER_API_URL || env.BACKEND_URL || "").trim();
-  if (!raw) return "";
-  const trimmed = raw.replace(/\/+$/, "");
-  if (trimmed.endsWith("/download-video")) return trimmed;
-  return `${trimmed}/download-video`;
-}
+    return cleaned
 
-function resolveBotToken(env) {
-  return String(env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN || "").trim();
-}
 
-async function telegramCall(env, method, payload) {
-  const token = resolveBotToken(env);
-  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is missing");
+def create_cookie_file(directory: Path) -> Optional[str]:
+    if not COOKIES_TEXT or not COOKIES_TEXT.strip():
+        return None
+    if "# Netscape HTTP Cookie File" not in COOKIES_TEXT and "\t" not in COOKIES_TEXT:
+        logger.warning("INSTAGRAM_COOKIES_TEXT format looks invalid; skipping cookie file.")
+        return None
 
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: JSON_HEADERS,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000)
-  });
+    cookie_path = directory / "instagram_cookies.txt"
+    cookie_path.write_text(COOKIES_TEXT, encoding="utf-8")
+    try:
+        os.chmod(cookie_path, 0o600)
+    except OSError:
+        pass
+    return str(cookie_path)
 
-  let result = {};
-  try {
-    result = await response.json();
-  } catch {
-    result = {};
-  }
 
-  if (!response.ok || !result.ok) {
-    throw new Error(result.description || `Telegram HTTP ${response.status}`);
-  }
-  return result;
-}
-
-async function sendMessage(env, chatId, text, keyboard = null) {
-  const payload = {
-    chat_id: chatId,
-    text,
-    disable_web_page_preview: true
-  };
-  if (keyboard) payload.reply_markup = keyboard;
-  return telegramCall(env, "sendMessage", payload);
-}
-
-async function answerCallbackQuery(env, callbackQueryId, text = "") {
-  return telegramCall(env, "answerCallbackQuery", {
-    callback_query_id: callbackQueryId,
-    text,
-    show_alert: false
-  });
-}
-
-async function sendStarsInvoice(env, chatId) {
-  const days = Math.max(1, Number.parseInt(env.STAR_SUB_DAYS || "30", 10) || 30);
-  const price = Math.max(1, Number.parseInt(env.STAR_SUB_PRICE || "50", 10) || 50);
-
-  return telegramCall(env, "sendInvoice", {
-    chat_id: chatId,
-    title: `${days} Günlük Sınırsız Instagram İndirme`,
-    description: "Günlük kota ve reklam beklemeden sınırsız açık Instagram video indirme aboneliği.",
-    payload: `sub:${chatId}:${days}`,
-    currency: "XTR",
-    prices: [{ label: `${days} Günlük Abonelik`, amount: price }]
-  });
-}
-
-function extractInstagramUrl(text) {
-  if (!text) return null;
-  const match = text.match(/https?:\/\/[^\s<>"']+/i);
-  if (!match) return null;
-
-  const cleaned = match[0].replace(/[),.!?;}\]]+$/g, "");
-  let parsed;
-  try {
-    parsed = new URL(cleaned);
-  } catch {
-    return null;
-  }
-
-  if (parsed.protocol !== "https:") return null;
-  if (parsed.username || parsed.password) return null;
-  if (parsed.port && parsed.port !== "443") return null;
-
-  const host = parsed.hostname.toLowerCase();
-  if (!new Set(["instagram.com", "www.instagram.com", "m.instagram.com"]).has(host)) return null;
-  if (!/^\/(reel|reels|p|tv)\//i.test(parsed.pathname)) return null;
-
-  return parsed.toString();
-}
-
-function utcDateKey() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function secondsUntilNextUtcMidnight() {
-  const now = new Date();
-  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
-  return Math.max(60, Math.floor((next.getTime() - now.getTime()) / 1000));
-}
-
-async function claimUpdateIdempotency(env, updateId) {
-  if (typeof updateId !== "number" && typeof updateId !== "string") return true;
-  if (!env.USAGE_KV) return true;
-
-  const key = `dedup:tg:${updateId}`;
-  if (await env.USAGE_KV.get(key)) return false;
-  await env.USAGE_KV.put(key, "1", { expirationTtl: 86400 });
-  return true;
-}
-
-async function isActiveSubscriber(env, userId) {
-  if (!env.USAGE_KV) return false;
-  const raw = await env.USAGE_KV.get(`sub:${userId}`);
-  if (!raw) return false;
-  const expiresAt = Number(raw);
-  return Number.isFinite(expiresAt) && expiresAt > Date.now();
-}
-
-async function activateSubscription(env, userId, days) {
-  if (!env.USAGE_KV) throw new Error("USAGE_KV binding is missing");
-  const key = `sub:${userId}`;
-  const existing = Number((await env.USAGE_KV.get(key)) || "0");
-  const base = existing > Date.now() ? existing : Date.now();
-  const expiresAt = base + days * 86400 * 1000;
-  const ttlSeconds = Math.max(3600, Math.floor((expiresAt - Date.now()) / 1000) + 86400);
-  await env.USAGE_KV.put(key, String(expiresAt), { expirationTtl: ttlSeconds });
-  return new Date(expiresAt);
-}
-
-async function grantAdBonus(env, userId) {
-  if (!env.USAGE_KV) throw new Error("USAGE_KV binding is missing");
-  const maxBonus = Math.max(1, Number.parseInt(env.MAX_DAILY_BONUS || "50", 10) || 50);
-  const key = `bonus:${userId}:${utcDateKey()}`;
-  const ttl = secondsUntilNextUtcMidnight() + 3600;
-
-  const current = Number.parseInt((await env.USAGE_KV.get(key)) || "0", 10) || 0;
-  if (current >= maxBonus) {
-    return { granted: false, totalBonus: current, maxBonus };
-  }
-  const next = current + 1;
-  await env.USAGE_KV.put(key, String(next), { expirationTtl: ttl });
-  return { granted: true, totalBonus: next, maxBonus };
-}
-
-async function checkAndConsumeQuotaKV(env, userId) {
-  if (!env.USAGE_KV) throw new Error("USAGE_KV binding is missing");
-
-  if (await isActiveSubscriber(env, userId)) {
-    return { allowed: true, subscriber: true, source: "subscription" };
-  }
-
-  const freeLimit = Math.max(1, Number.parseInt(env.MAX_DAILY_DOWNLOADS || "5", 10) || 5);
-  const ttl = secondsUntilNextUtcMidnight() + 3600;
-
-  const usedKey = `usage:${userId}:${utcDateKey()}`;
-  const bonusKey = `bonus:${userId}:${utcDateKey()}`;
-
-  const used = Number.parseInt((await env.USAGE_KV.get(usedKey)) || "0", 10) || 0;
-  const bonus = Number.parseInt((await env.USAGE_KV.get(bonusKey)) || "0", 10) || 0;
-
-  if (used < freeLimit) {
-    const nextUsed = used + 1;
-    await env.USAGE_KV.put(usedKey, String(nextUsed), { expirationTtl: ttl });
+def detect_mime_type(path: Path) -> str:
+    ext = path.suffix.lower()
     return {
-      allowed: true,
-      subscriber: false,
-      source: "free",
-      usedKey,
-      prevUsed: used,
-      nextUsed,
-      freeLimit,
-      bonusRemaining: bonus
-    };
-  }
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".m4v": "video/mp4",
+    }.get(ext, "video/mp4")
 
-  if (bonus > 0) {
-    const nextBonus = bonus - 1;
-    await env.USAGE_KV.put(bonusKey, String(nextBonus), { expirationTtl: ttl });
+
+def probe_video_dimensions(video_path: Path) -> Tuple[Optional[int], Optional[int]]:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None, None
+
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:stream_tags=rotate",
+                "-show_entries",
+                "stream_side_data=rotation",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None, None
+
+        payload = json.loads(proc.stdout)
+        streams = payload.get("streams") or []
+        if not streams:
+            return None, None
+
+        stream = streams[0]
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return None, None
+
+        rotation = 0
+        tags = stream.get("tags") or {}
+        if "rotate" in tags:
+            try:
+                rotation = int(float(tags["rotate"]))
+            except (TypeError, ValueError):
+                rotation = 0
+
+        if rotation == 0:
+            for side in stream.get("side_data_list") or []:
+                if "rotation" in side:
+                    try:
+                        rotation = int(float(side["rotation"]))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+
+        if abs(rotation) % 180 == 90:
+            width, height = height, width
+
+        return width, height
+    except Exception:
+        logger.debug("ffprobe dimension check failed", exc_info=True)
+        return None, None
+
+
+def _run_yt_dlp_subprocess(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg binary not found")
+
+    output_template = str(out_dir / "video.%(ext)s")
+    opts = {
+        "outtmpl": output_template,
+        "format": "bestvideo*+bestaudio/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": False,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+        "socket_timeout": 30,
+        "continuedl": False,
+        "overwrites": True,
+        "cachedir": False,
+        "restrictfilenames": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.instagram.com/",
+        },
+    }
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+
+    if not info:
+        raise RuntimeError("empty media response")
+
+    candidates = [
+        p
+        for p in out_dir.iterdir()
+        if p.is_file() and p.name.startswith("video.") and p.suffix.lower() in VIDEO_EXTS
+    ]
+    if not candidates:
+        raise RuntimeError("empty media response")
+
+    candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+    video_path = candidates[0]
+    if video_path.stat().st_size <= 0:
+        raise RuntimeError("empty media response")
+
+    return video_path
+
+
+def download_instagram_video_sync(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
+    return _run_yt_dlp_subprocess(url, out_dir, cookie_file)
+
+
+async def send_telegram_message(chat_id: int, text: str) -> bool:
+    if not BOT_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN is missing")
+        return False
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{TELEGRAM_API}/sendMessage",
+                json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+            )
+            data = resp.json() if resp.content else {}
+            if not resp.is_success or not data.get("ok"):
+                logger.error("Telegram sendMessage failed: status=%s", resp.status_code)
+                return False
+            return True
+    except Exception:
+        logger.exception("Telegram sendMessage exception")
+        return False
+
+
+def send_video_sync(chat_id: int, video_path: Path) -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Telegram bot token is missing")
+
+    mime_type = detect_mime_type(video_path)
+    width, height = probe_video_dimensions(video_path)
+
+    data = {
+        "chat_id": str(chat_id),
+        "supports_streaming": "true",
+        "caption": "✅ Instagram videon hazır!",
+    }
+    if width and height:
+        data["width"] = str(width)
+        data["height"] = str(height)
+
+    with video_path.open("rb") as video_file:
+        resp = httpx.post(
+            f"{TELEGRAM_API}/sendVideo",
+            data=data,
+            files={"video": (video_path.name, video_file, mime_type)},
+            timeout=httpx.Timeout(300, connect=30),
+        )
+
+    try:
+        resp_json = resp.json()
+    except Exception:
+        resp_json = {}
+
+    if not resp.is_success or not resp_json.get("ok"):
+        desc = resp_json.get("description", f"Telegram HTTP {resp.status_code}")
+        raise RuntimeError(f"Telegram video upload failed: {desc}")
+
+
+def classify_error(error: Exception) -> str:
+    msg = str(error).lower()
+
+    if "ffmpeg binary not found" in msg or "ffmpeg" in msg or "postprocessing" in msg:
+        return "Video dönüştürme sırasında sorun oluştu. Lütfen başka bir video dene."
+    if "impersonate" in msg or "curl_cffi" in msg or "impersonation" in msg:
+        return "İstemci bağlantısı sırasında sorun oluştu. Lütfen daha sonra tekrar dene."
+    if "empty media response" in msg or "no video" in msg or "no formats found" in msg:
+        return (
+            "Instagram videoya erişilemedi. Oturum veya içerik erişim kısıtlaması olabilir. "
+            "Yalnızca herkese açık videolar desteklenir."
+        )
+    if "login required" in msg or "private" in msg or "not available" in msg or "login" in msg:
+        return "Bu Instagram içeriğine erişilemiyor. Yalnızca herkese açık videolar desteklenir."
+    if "429" in msg or "rate limit" in msg:
+        return "Instagram istek sınırına ulaşıldı. Lütfen daha sonra tekrar dene."
+    if "403" in msg:
+        return "Instagram erişimi reddetti. İçerik kısıtlı veya geçici olarak engelli olabilir."
+    if "telegram video upload failed" in msg and ("too big" in msg or "file is too large" in msg):
+        return "Video indirildi ancak Telegram gönderim sınırını (50 MB) aştığı için gönderilemedi."
+    if "telegram video upload failed" in msg:
+        return "Video indirildi ancak Telegram'a yüklenemedi. Lütfen tekrar dene."
+
+    return "Video indirilirken beklenmeyen bir sorun oluştu. Lütfen daha sonra tekrar dene."
+
+
+async def process_download(chat_id: int, url: str) -> None:
+    async with JOB_SEMAPHORE:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="instagram_"))
+        try:
+            logger.info("Download started for chat_id=%s", chat_id)
+            cookie_file = create_cookie_file(tmp_dir)
+
+            try:
+                video_path = await asyncio.wait_for(
+                    asyncio.to_thread(download_instagram_video_sync, url, tmp_dir, cookie_file),
+                    timeout=DOWNLOAD_TIMEOUT,
+                )
+            except Exception as first_err:
+                logger.warning("Primary download attempt failed for chat_id=%s: %s", chat_id, type(first_err).__name__)
+                if not cookie_file:
+                    raise
+                video_path = await asyncio.wait_for(
+                    asyncio.to_thread(download_instagram_video_sync, url, tmp_dir, None),
+                    timeout=DOWNLOAD_TIMEOUT,
+                )
+
+            logger.info("Download completed for chat_id=%s (%s bytes)", chat_id, video_path.stat().st_size)
+            await asyncio.to_thread(send_video_sync, chat_id, video_path)
+            logger.info("Video sent to chat_id=%s", chat_id)
+
+        except asyncio.TimeoutError:
+            logger.error("Download timeout for chat_id=%s", chat_id)
+            await send_telegram_message(chat_id, "⏱️ Video indirme işlemi zaman aşımına uğradı. Lütfen tekrar dene.")
+        except Exception as exc:
+            logger.exception("Download failed for chat_id=%s", chat_id)
+            await send_telegram_message(chat_id, f"❌ {classify_error(exc)}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@app.get("/")
+async def home():
     return {
-      allowed: true,
-      subscriber: false,
-      source: "bonus",
-      bonusKey,
-      prevBonus: bonus,
-      nextBonus,
-      freeLimit,
-      bonusRemaining: nextBonus
-    };
-  }
-
-  return { allowed: false, subscriber: false, freeLimit, bonusRemaining: 0 };
-}
-
-async function refundQuotaKV(env, quota) {
-  if (!env.USAGE_KV || !quota?.allowed || quota.subscriber) return;
-  const ttl = secondsUntilNextUtcMidnight() + 3600;
-
-  if (quota.source === "free" && quota.usedKey) {
-    const cur = Number.parseInt((await env.USAGE_KV.get(quota.usedKey)) || "0", 10) || 0;
-    if (cur === quota.nextUsed) {
-      await env.USAGE_KV.put(quota.usedKey, String(quota.prevUsed), { expirationTtl: ttl });
-    }
-  } else if (quota.source === "bonus" && quota.bonusKey) {
-    const cur = Number.parseInt((await env.USAGE_KV.get(quota.bonusKey)) || "0", 10) || 0;
-    if (cur === quota.nextBonus) {
-      await env.USAGE_KV.put(quota.bonusKey, String(quota.prevBonus), { expirationTtl: ttl });
-    }
-  }
-}
-
-async function handleAdReward(request, env) {
-  const expectedToken = String(env.ADSGRAM_TOKEN || "").trim();
-  const providedToken =
-    request.headers.get("X-Adsgram-Token") ||
-    new URL(request.url).searchParams.get("token") ||
-    "";
-
-  if (!expectedToken || providedToken !== expectedToken) {
-    return jsonResponse({ error: "Unauthorized" }, 401);
-  }
-
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
-
-  const urlParams = new URL(request.url).searchParams;
-  const userId = String(body.user_id || urlParams.get("userid") || urlParams.get("uid") || "").trim();
-  if (!/^\d+$/.test(userId)) {
-    return jsonResponse({ error: "Invalid user_id" }, 400);
-  }
-
-  const res = await grantAdBonus(env, userId);
-  if (res.granted) {
-    try {
-      await sendMessage(
-        env,
-        Number(userId),
-        `🎉 Reklam doğrulandı! Hesabına +1 indirme hakkı eklendi (Bonus hak: ${res.totalBonus}).`
-      );
-    } catch {}
-  }
-
-  return jsonResponse({ ok: true, ...res });
-}
-
-async function handleStatus(env, chatId, userId) {
-  if (await isActiveSubscriber(env, userId)) {
-    const expiresRaw = Number((await env.USAGE_KV.get(`sub:${userId}`)) || "0");
-    const dateStr = new Date(expiresRaw).toISOString().slice(0, 10);
-    return sendMessage(
-      env,
-      chatId,
-      `⭐ Aktif aboneliğin var (Bitiş: ${dateStr} UTC). Sınırsız indirebilirsin.`,
-      buildQuotaKeyboard(env, userId, false)
-    );
-  }
-
-  const freeLimit = Math.max(1, Number.parseInt(env.MAX_DAILY_DOWNLOADS || "5", 10) || 5);
-  const used = Number.parseInt((await env.USAGE_KV.get(`usage:${userId}:${utcDateKey()}`)) || "0", 10) || 0;
-  const bonus = Number.parseInt((await env.USAGE_KV.get(`bonus:${userId}:${utcDateKey()}`)) || "0", 10) || 0;
-  const freeLeft = Math.max(0, freeLimit - used);
-
-  return sendMessage(
-    env,
-    chatId,
-    `📊 Bugünkü Hakların (UTC)\n• Ücretsiz kalan: ${freeLeft}/${freeLimit}\n• Reklam bonus hak: ${bonus}`,
-    buildQuotaKeyboard(env, userId, freeLeft === 0 && bonus === 0)
-  );
-}
-
-async function handleStart(env, chatId, userId) {
-  const freeLimit = Math.max(1, Number.parseInt(env.MAX_DAILY_DOWNLOADS || "5", 10) || 5);
-  const text =
-    `👋 Hoş geldin!\n\n${BOT_DESCRIPTION}\n\n` +
-    `🎁 Günlük ${freeLimit} ücretsiz indirme hakkın var. Bittiğinde reklam izleyerek +1 hak kazanabilir veya Stars ile abone olabilirsin.\n\n` +
-    `📥 Herkese açık bir Instagram video bağlantısı gönder.`;
-  return sendMessage(env, chatId, text, buildQuotaKeyboard(env, userId, false));
-}
-
-async function handleVideoRequest(env, chatId, userId, text) {
-  const url = extractInstagramUrl(text);
-  if (!url) {
-    return sendMessage(env, chatId, INSTAGRAM_WARNING, buildQuotaKeyboard(env, userId, false));
-  }
-
-  let quota;
-  try {
-    quota = await checkAndConsumeQuotaKV(env, userId);
-  } catch (err) {
-    console.error("KV quota error:", err?.message || err);
-    return sendMessage(env, chatId, "⚠️ Şu anda istek kontrolü yapılamıyor. Lütfen daha sonra tekrar dene.");
-  }
-
-  if (!quota.allowed) {
-    return sendMessage(
-      env,
-      chatId,
-      `⏳ Günlük ${quota.freeLimit} ücretsiz indirme hakkın doldu.\n\n` +
-        `📺 Reklam izleyerek +1 hak kazanabilir veya ⭐ Stars ile sınırsız aboneliğe geçebilirsin.\n` +
-        `Yeni ücretsiz haklar UTC gün değişiminde yenilenir.`,
-      buildQuotaKeyboard(env, userId, true)
-    );
-  }
-
-  const endpoint = buildRenderDownloadUrl(env);
-  const apiKey = String(env.RENDER_API_KEY || "").trim();
-
-  if (!endpoint || !isValidHttpsUrl(endpoint) || !apiKey) {
-    try {
-      await refundQuotaKV(env, quota);
-    } catch {}
-    return sendMessage(env, chatId, "❌ İndirme servisi şu anda yapılandırılmamış. Lütfen daha sonra tekrar dene.");
-  }
-
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-API-Key": apiKey
-      },
-      body: JSON.stringify({ url, chat_id: Number(chatId) }),
-      signal: AbortSignal.timeout(20000)
-    });
-
-    let result = {};
-    try {
-      result = await response.json();
-    } catch {
-      result = {};
+        "status": "online",
+        "service": "Instagram Video Downloader",
+        "supported_platform": "Instagram",
+        "tiktok_enabled": False,
     }
 
-    if (response.status !== 202 || result.accepted !== true) {
-      throw new Error(result.detail || result.error || `Render HTTP ${response.status}`);
-    }
 
-    const suffix = quota.subscriber
-      ? " (Abonelik: Sınırsız)"
-      : ` (Kaynak: ${quota.source === "bonus" ? "Reklam Bonus" : "Ücretsiz"}, Bonus kalan: ${quota.bonusRemaining})`;
+@app.get("/health")
+async def health():
+    return {"status": "healthy"}
 
-    await sendMessage(
-      env,
-      chatId,
-      `⏳ Instagram videon işleme alındı.${suffix}\n\nİndirme tamamlandığında video otomatik olarak gönderilecek.`,
-      buildQuotaKeyboard(env, userId, false)
-    );
-  } catch (err) {
-    console.error("Render request error:", err?.message || err);
-    try {
-      await refundQuotaKV(env, quota);
-    } catch {}
-    await sendMessage(env, chatId, "❌ İndirme isteği şu anda başlatılamadı. Lütfen biraz sonra tekrar dene.");
-  }
-}
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
+@app.post("/download-video", status_code=202)
+async def download_video(
+    payload: DownloadRequest,
+    background_tasks: BackgroundTasks,
+    x_api_key: str = Header(default=""),
+):
+    if not API_SECRET:
+        raise HTTPException(status_code=503, detail="API_SHARED_SECRET is not configured")
+    if x_api_key != API_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
-    if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({
-        status: "online",
-        service: "Instagram Video Bot",
-        supported_platform: "Instagram",
-        tiktok_enabled: false
-      });
-    }
+    try:
+        validated_url = validate_instagram_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if (request.method === "POST" && url.pathname === "/ad-reward") {
-      return handleAdReward(request, env);
-    }
-
-    if (request.method !== "POST") {
-      return jsonResponse({ status: "online", service: "Instagram Video Bot" });
-    }
-
-    const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-    if (secret && (request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "") !== secret) {
-      return jsonResponse({ error: "Unauthorized" }, 401);
-    }
-
-    let update;
-    try {
-      update = await request.json();
-    } catch {
-      return jsonResponse({ error: "Invalid JSON" }, 400);
-    }
-
-    try {
-      const isFresh = await claimUpdateIdempotency(env, update?.update_id);
-      if (!isFresh) return jsonResponse({ ok: true, duplicate: true });
-    } catch {}
-
-    if (update?.pre_checkout_query) {
-      await telegramCall(env, "answerPreCheckoutQuery", {
-        pre_checkout_query_id: update.pre_checkout_query.id,
-        ok: true
-      });
-      return jsonResponse({ ok: true });
-    }
-
-    if (update?.callback_query) {
-      const cq = update.callback_query;
-      const chatId = cq.message?.chat?.id;
-      const userId = cq.from?.id;
-      if (cq.data === "sub:buy" && chatId) {
-        await answerCallbackQuery(env, cq.id, "Stars faturası açılıyor...");
-        await sendStarsInvoice(env, chatId);
-      } else if (userId && chatId) {
-        await answerCallbackQuery(env, cq.id);
-      }
-      return jsonResponse({ ok: true });
-    }
-
-    const message = update?.message || update?.edited_message;
-    if (!message?.chat?.id || !message?.from?.id) return jsonResponse({ ok: true });
-
-    const chatId = message.chat.id;
-    const userId = message.from.id;
-
-    if (message.successful_payment) {
-      const payload = String(message.successful_payment.invoice_payload || "");
-      const days = Math.max(1, Number.parseInt(payload.split(":")[2] || env.STAR_SUB_DAYS || "30", 10) || 30);
-      const until = await activateSubscription(env, userId, days);
-      await sendMessage(
-        env,
-        chatId,
-        `🎉 Aboneliğin aktif! ${until.toISOString().slice(0, 10)} (UTC) tarihine kadar sınırsız indirebilirsin.`,
-        buildQuotaKeyboard(env, userId, false)
-      );
-      return jsonResponse({ ok: true });
-    }
-
-    const text = String(message.text || message.caption || "").trim();
-    if (!text) {
-      await sendMessage(env, chatId, INSTAGRAM_WARNING, buildQuotaKeyboard(env, userId, false));
-      return jsonResponse({ ok: true });
-    }
-
-    if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
-      await handleStart(env, chatId, userId);
-      return jsonResponse({ ok: true });
-    }
-
-    if (/^\/status(?:@\w+)?(?:\s|$)/i.test(text)) {
-      await handleStatus(env, chatId, userId);
-      return jsonResponse({ ok: true });
-    }
-
-    if (/^\/help(?:@\w+)?(?:\s|$)/i.test(text)) {
-      await sendMessage(
-        env,
-        chatId,
-        `${BOT_DESCRIPTION}\n\nKomutlar: /start, /status\n📥 Açık Instagram video bağlantısı gönder.`,
-        buildQuotaKeyboard(env, userId, false)
-      );
-      return jsonResponse({ ok: true });
-    }
-
-    await handleVideoRequest(env, chatId, userId, text);
-    return jsonResponse({ ok: true });
-  }
-};
+    background_tasks.add_task(process_download, payload.chat_id, validated_url)
+    return {"accepted": True, "message": "Download task accepted", "platform": "instagram"}
