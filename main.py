@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 app = FastAPI()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+YTDLP_PROXY = os.getenv("YTDLP_PROXY", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "1800"))
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(50 * 1024 * 1024)))
 TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 * 1024)))
@@ -58,14 +59,14 @@ async def send_tg_video(chat_id: int | str, file_path: str, caption: str = "") -
             return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
+def build_ydl_opts(out_dir: str, max_duration: int, use_impersonate: bool = True) -> Dict[str, Any]:
     def duration_filter(info: Dict[str, Any], *, incomplete: bool) -> Optional[str]:
         dur = info.get("duration")
         if dur and dur > max_duration:
             return f"Video süresi {max_duration} saniyeden uzun."
         return None
 
-    return {
+    opts: Dict[str, Any] = {
         "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
         "format": "bv*+ba/b",
         "merge_output_format": "mp4",
@@ -75,36 +76,58 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
         "match_filter": duration_filter,
         "http_headers": build_headers(),
     }
+    if YTDLP_PROXY:
+        opts["proxy"] = YTDLP_PROXY
+    if use_impersonate:
+        opts["impersonate"] = "chrome"
+    return opts
 
 
 def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, Any]:
-    opts = build_ydl_opts(out_dir, max_duration)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            return {"ok": False, "reason": "no_info"}
+    info: Optional[Dict[str, Any]] = None
+    ydl_used: Optional[yt_dlp.YoutubeDL] = None
 
-        if "entries" in info and info["entries"]:
-            info = next((e for e in info["entries"] if e), info)
+    for use_imp in (True, False):
+        opts = build_ydl_opts(out_dir, max_duration, use_impersonate=use_imp)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                ydl_used = ydl
+            break
+        except Exception as first_err:
+            err_str = str(first_err)
+            if use_imp and (
+                "impersonate" in err_str
+                or "status code 0" in err_str
+                or isinstance(first_err, TypeError)
+            ):
+                continue
+            raise
 
-        filepath = ydl.prepare_filename(info)
-        if not os.path.exists(filepath):
-            base, _ = os.path.splitext(filepath)
-            for ext in (".mp4", ".mkv", ".webm", ".mov"):
-                if os.path.exists(base + ext):
-                    filepath = base + ext
-                    break
+    if not info or not ydl_used:
+        return {"ok": False, "reason": "no_info"}
 
-        if not os.path.exists(filepath):
-            return {"ok": False, "reason": "file_missing"}
+    if "entries" in info and info["entries"]:
+        info = next((e for e in info["entries"] if e), info)
 
-        size = os.path.getsize(filepath)
-        if size > MAX_FILE_BYTES:
-            return {"ok": False, "reason": "too_large_config", "size": size}
-        if size > TG_DIRECT_UPLOAD_LIMIT:
-            return {"ok": False, "reason": "too_large_telegram", "size": size}
+    filepath = ydl_used.prepare_filename(info)
+    if not os.path.exists(filepath):
+        base, _ = os.path.splitext(filepath)
+        for ext in (".mp4", ".mkv", ".webm", ".mov"):
+            if os.path.exists(base + ext):
+                filepath = base + ext
+                break
 
-        return {"ok": True, "path": filepath, "title": info.get("title") or "", "size": size}
+    if not os.path.exists(filepath):
+        return {"ok": False, "reason": "file_missing"}
+
+    size = os.path.getsize(filepath)
+    if size > MAX_FILE_BYTES:
+        return {"ok": False, "reason": "too_large_config", "size": size}
+    if size > TG_DIRECT_UPLOAD_LIMIT:
+        return {"ok": False, "reason": "too_large_telegram", "size": size}
+
+    return {"ok": True, "path": filepath, "title": info.get("title") or "", "size": size}
 
 
 @app.get("/health")
@@ -125,6 +148,24 @@ async def download_video(request: Request) -> JSONResponse:
 
     if not chat_id or not url:
         return JSONResponse({"ok": False, "error": "missing_params"}, status_code=400)
+
+    try:
+        parsed = httpx.URL(url)
+        host = (parsed.host or "").lower()
+        path = parsed.path.rstrip("/")
+        if ("tiktok.com" in host or "vm.tiktok.com" == host or "vt.tiktok.com" == host) and path in (
+            "",
+            "/foryou",
+            "/following",
+            "/explore",
+        ):
+            await send_tg_message(
+                chat_id,
+                "Lütfen TikTok ana sayfası yerine doğrudan bir video bağlantısı gönder.",
+            )
+            return JSONResponse({"ok": False, "error": "unsupported_url"}, status_code=400)
+    except Exception:
+        pass
 
     tmp_dir = tempfile.mkdtemp(prefix="tgdl_")
     try:
@@ -151,6 +192,12 @@ async def download_video(request: Request) -> JSONResponse:
     except yt_dlp.utils.DownloadError as e:
         err_text = str(e)
         print(f"[yt-dlp DownloadError] {err_text}")
+        if "Unsupported URL" in err_text:
+            await send_tg_message(
+                chat_id,
+                "Bu bağlantı desteklenmiyor. Lütfen doğrudan bir video bağlantısı gönder.",
+            )
+            return JSONResponse({"ok": False, "error": "unsupported_url"})
         if (
             "No video formats found" in err_text
             or "Requested format is not available" in err_text
