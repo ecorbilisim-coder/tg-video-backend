@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -19,9 +19,9 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-logger = logging.getLogger("instagram-video-bot")
+logger = logging.getLogger("instagram-media-bot")
 
-app = FastAPI(title="Instagram Video Downloader API", version="1.2.0")
+app = FastAPI(title="Instagram Media Downloader API", version="1.3.0")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 API_SECRET = os.getenv("API_SHARED_SECRET", "").strip()
@@ -35,11 +35,45 @@ JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 ALLOWED_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
 ALLOWED_PATH_RE = re.compile(r"^/(reel|reels|p|tv)/", re.IGNORECASE)
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+CAPTIONS = {
+    "tr": {
+        "video_ok": "✅ Instagram videon hazır!",
+        "photo_ok": "✅ Instagram fotoğrafın hazır!",
+        "timeout": "⏱️ İndirme işlemi zaman aşımına uğradı. Lütfen tekrar dene.",
+    },
+    "en": {
+        "video_ok": "✅ Your Instagram video is ready!",
+        "photo_ok": "✅ Your Instagram photo is ready!",
+        "timeout": "⏱️ Download timed out. Please try again.",
+    },
+    "ru": {
+        "video_ok": "✅ Видео из Instagram готово!",
+        "photo_ok": "✅ Фото из Instagram готово!",
+        "timeout": "⏱️ Время загрузки истекло. Попробуйте ещё раз.",
+    },
+    "ar": {
+        "video_ok": "✅ فيديو Instagram جاهز!",
+        "photo_ok": "✅ صورة Instagram جاهزة!",
+        "timeout": "⏱️ انتهت مهلة التنزيل. حاول مرة أخرى.",
+    },
+}
 
 
 class DownloadRequest(BaseModel):
     url: str = Field(min_length=10, max_length=2048)
     chat_id: int
+    media_type: Literal["auto", "video", "photo"] = "auto"
+    lang: str = "tr"
+
+
+def get_captions(lang: str) -> dict:
+    code = (lang or "tr").lower()
+    for k in ("en", "ru", "ar", "tr"):
+        if code.startswith(k):
+            return CAPTIONS[k]
+    return CAPTIONS["tr"]
 
 
 def validate_instagram_url(url: str) -> str:
@@ -87,7 +121,11 @@ def detect_mime_type(path: Path) -> str:
         ".webm": "video/webm",
         ".mkv": "video/x-matroska",
         ".m4v": "video/mp4",
-    }.get(ext, "video/mp4")
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }.get(ext, "application/octet-stream")
 
 
 def probe_video_dimensions(video_path: Path) -> Tuple[Optional[int], Optional[int]]:
@@ -156,11 +194,11 @@ def probe_video_dimensions(video_path: Path) -> Tuple[Optional[int], Optional[in
         return None, None
 
 
-def _run_yt_dlp_subprocess(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
+def _download_video_sync(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg binary not found")
 
-    output_template = str(out_dir / "video.%(ext)s")
+    output_template = str(out_dir / "media.%(ext)s")
     opts = {
         "outtmpl": output_template,
         "format": "bestvideo*+bestaudio/best",
@@ -197,7 +235,7 @@ def _run_yt_dlp_subprocess(url: str, out_dir: Path, cookie_file: Optional[str]) 
     candidates = [
         p
         for p in out_dir.iterdir()
-        if p.is_file() and p.name.startswith("video.") and p.suffix.lower() in VIDEO_EXTS
+        if p.is_file() and p.name.startswith("media.") and p.suffix.lower() in VIDEO_EXTS
     ]
     if not candidates:
         raise RuntimeError("empty media response")
@@ -210,8 +248,69 @@ def _run_yt_dlp_subprocess(url: str, out_dir: Path, cookie_file: Optional[str]) 
     return video_path
 
 
-def download_instagram_video_sync(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
-    return _run_yt_dlp_subprocess(url, out_dir, cookie_file)
+def _download_photo_sync(url: str, out_dir: Path, cookie_file: Optional[str]) -> Path:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.instagram.com/",
+    }
+    opts = {
+        "skip_download": True,
+        "quiet": True,
+        "no_warnings": True,
+        "http_headers": headers,
+    }
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+
+    photo_url = None
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+
+    if isinstance(info, dict):
+        if info.get("entries"):
+            first = info["entries"][0] or {}
+            photo_url = first.get("url") or first.get("thumbnail")
+        else:
+            photo_url = info.get("thumbnail") or info.get("url")
+
+    if not photo_url or not str(photo_url).startswith("https://"):
+        raise RuntimeError("empty media response")
+
+    resp = httpx.get(photo_url, headers=headers, timeout=60, follow_redirects=True)
+    resp.raise_for_status()
+    if not resp.content:
+        raise RuntimeError("empty media response")
+
+    ctype = (resp.headers.get("content-type") or "").lower()
+    ext = ".jpg"
+    if "png" in ctype:
+        ext = ".png"
+    elif "webp" in ctype:
+        ext = ".webp"
+
+    out_path = out_dir / f"photo{ext}"
+    out_path.write_bytes(resp.content)
+    return out_path
+
+
+def download_instagram_media_sync(
+    url: str, out_dir: Path, cookie_file: Optional[str], media_type: str
+) -> Tuple[Literal["video", "photo"], Path]:
+    if media_type == "photo":
+        return "photo", _download_photo_sync(url, out_dir, cookie_file)
+
+    try:
+        return "video", _download_video_sync(url, out_dir, cookie_file)
+    except Exception as vid_err:
+        if media_type == "video":
+            raise
+        if re.match(r"^https?://(?:www\.|m\.)?instagram\.com/p/", url, re.IGNORECASE):
+            logger.info("Video fetch failed for /p/ link, trying photo fallback: %s", type(vid_err).__name__)
+            return "photo", _download_photo_sync(url, out_dir, cookie_file)
+        raise
 
 
 async def send_telegram_message(chat_id: int, text: str) -> bool:
@@ -235,7 +334,7 @@ async def send_telegram_message(chat_id: int, text: str) -> bool:
         return False
 
 
-def send_video_sync(chat_id: int, video_path: Path) -> None:
+def send_video_sync(chat_id: int, video_path: Path, caption: str) -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Telegram bot token is missing")
 
@@ -245,7 +344,7 @@ def send_video_sync(chat_id: int, video_path: Path) -> None:
     data = {
         "chat_id": str(chat_id),
         "supports_streaming": "true",
-        "caption": "✅ Instagram videon hazır!",
+        "caption": caption,
     }
     if width and height:
         data["width"] = str(width)
@@ -269,60 +368,82 @@ def send_video_sync(chat_id: int, video_path: Path) -> None:
         raise RuntimeError(f"Telegram video upload failed: {desc}")
 
 
+def send_photo_sync(chat_id: int, photo_path: Path, caption: str) -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Telegram bot token is missing")
+
+    mime_type = detect_mime_type(photo_path)
+    with photo_path.open("rb") as photo_file:
+        resp = httpx.post(
+            f"{TELEGRAM_API}/sendPhoto",
+            data={"chat_id": str(chat_id), "caption": caption},
+            files={"photo": (photo_path.name, photo_file, mime_type)},
+            timeout=httpx.Timeout(120, connect=30),
+        )
+
+    try:
+        resp_json = resp.json()
+    except Exception:
+        resp_json = {}
+
+    if not resp.is_success or not resp_json.get("ok"):
+        desc = resp_json.get("description", f"Telegram HTTP {resp.status_code}")
+        raise RuntimeError(f"Telegram photo upload failed: {desc}")
+
+
 def classify_error(error: Exception) -> str:
     msg = str(error).lower()
 
     if "ffmpeg binary not found" in msg or "ffmpeg" in msg or "postprocessing" in msg:
-        return "Video dönüştürme sırasında sorun oluştu. Lütfen başka bir video dene."
-    if "impersonate" in msg or "curl_cffi" in msg or "impersonation" in msg:
-        return "İstemci bağlantısı sırasında sorun oluştu. Lütfen daha sonra tekrar dene."
+        return "Video dönüştürme sırasında sorun oluştu. Lütfen başka bir içerik dene."
     if "empty media response" in msg or "no video" in msg or "no formats found" in msg:
         return (
-            "Instagram videoya erişilemedi. Oturum veya içerik erişim kısıtlaması olabilir. "
-            "Yalnızca herkese açık videolar desteklenir."
+            "Instagram içeriğine erişilemedi. Oturum veya erişim kısıtlaması olabilir. "
+            "Yalnızca herkese açık içerikler desteklenir."
         )
     if "login required" in msg or "private" in msg or "not available" in msg or "login" in msg:
-        return "Bu Instagram içeriğine erişilemiyor. Yalnızca herkese açık videolar desteklenir."
+        return "Bu Instagram içeriğine erişilemiyor. Yalnızca herkese açık içerikler desteklenir."
     if "429" in msg or "rate limit" in msg:
         return "Instagram istek sınırına ulaşıldı. Lütfen daha sonra tekrar dene."
     if "403" in msg:
         return "Instagram erişimi reddetti. İçerik kısıtlı veya geçici olarak engelli olabilir."
-    if "telegram video upload failed" in msg and ("too big" in msg or "file is too large" in msg):
-        return "Video indirildi ancak Telegram gönderim sınırını (50 MB) aştığı için gönderilemedi."
-    if "telegram video upload failed" in msg:
-        return "Video indirildi ancak Telegram'a yüklenemedi. Lütfen tekrar dene."
+    if "too big" in msg or "file is too large" in msg:
+        return "Dosya Telegram gönderim sınırını aştığı için gönderilemedi."
 
-    return "Video indirilirken beklenmeyen bir sorun oluştu. Lütfen daha sonra tekrar dene."
+    return "İçerik indirilirken beklenmeyen bir sorun oluştu. Lütfen daha sonra tekrar dene."
 
 
-async def process_download(chat_id: int, url: str) -> None:
+async def process_download(chat_id: int, url: str, media_type: str, lang: str) -> None:
+    caps = get_captions(lang)
     async with JOB_SEMAPHORE:
         tmp_dir = Path(tempfile.mkdtemp(prefix="instagram_"))
         try:
-            logger.info("Download started for chat_id=%s", chat_id)
+            logger.info("Download started for chat_id=%s type=%s", chat_id, media_type)
             cookie_file = create_cookie_file(tmp_dir)
 
             try:
-                video_path = await asyncio.wait_for(
-                    asyncio.to_thread(download_instagram_video_sync, url, tmp_dir, cookie_file),
+                kind, media_path = await asyncio.wait_for(
+                    asyncio.to_thread(download_instagram_media_sync, url, tmp_dir, cookie_file, media_type),
                     timeout=DOWNLOAD_TIMEOUT,
                 )
             except Exception as first_err:
-                logger.warning("Primary download attempt failed for chat_id=%s: %s", chat_id, type(first_err).__name__)
+                logger.warning("Primary attempt failed for chat_id=%s: %s", chat_id, type(first_err).__name__)
                 if not cookie_file:
                     raise
-                video_path = await asyncio.wait_for(
-                    asyncio.to_thread(download_instagram_video_sync, url, tmp_dir, None),
+                kind, media_path = await asyncio.wait_for(
+                    asyncio.to_thread(download_instagram_media_sync, url, tmp_dir, None, media_type),
                     timeout=DOWNLOAD_TIMEOUT,
                 )
 
-            logger.info("Download completed for chat_id=%s (%s bytes)", chat_id, video_path.stat().st_size)
-            await asyncio.to_thread(send_video_sync, chat_id, video_path)
-            logger.info("Video sent to chat_id=%s", chat_id)
+            if kind == "photo":
+                await asyncio.to_thread(send_photo_sync, chat_id, media_path, caps["photo_ok"])
+            else:
+                await asyncio.to_thread(send_video_sync, chat_id, media_path, caps["video_ok"])
+            logger.info("Media sent to chat_id=%s (%s)", chat_id, kind)
 
         except asyncio.TimeoutError:
             logger.error("Download timeout for chat_id=%s", chat_id)
-            await send_telegram_message(chat_id, "⏱️ Video indirme işlemi zaman aşımına uğradı. Lütfen tekrar dene.")
+            await send_telegram_message(chat_id, caps["timeout"])
         except Exception as exc:
             logger.exception("Download failed for chat_id=%s", chat_id)
             await send_telegram_message(chat_id, f"❌ {classify_error(exc)}")
@@ -334,7 +455,7 @@ async def process_download(chat_id: int, url: str) -> None:
 async def home():
     return {
         "status": "online",
-        "service": "Instagram Video Downloader",
+        "service": "Instagram Media Downloader",
         "supported_platform": "Instagram",
         "tiktok_enabled": False,
     }
@@ -361,5 +482,7 @@ async def download_video(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    background_tasks.add_task(process_download, payload.chat_id, validated_url)
+    background_tasks.add_task(
+        process_download, payload.chat_id, validated_url, payload.media_type, payload.lang
+    )
     return {"accepted": True, "message": "Download task accepted", "platform": "instagram"}
