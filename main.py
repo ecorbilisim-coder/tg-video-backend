@@ -11,14 +11,13 @@ from fastapi.responses import JSONResponse
 app = FastAPI()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+INSTAGRAM_COOKIES_TEXT = os.getenv("INSTAGRAM_COOKIES_TEXT", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "1800"))
-MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(50 * 1024 * 1024)))
-TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 * 1024)))
 
 NO_MEDIA_MESSAGE = (
     "Bu Instagram bağlantısında indirilebilir bir video bulunamadı veya erişim verilmedi. "
-    "Şu an yalnızca açık Instagram Reels ve video bağlantıları destekleniyor; "
-    "fotoğraf, karusel ve gizli hesaplar indirilemiyor."
+    "Yalnızca açık Instagram Reels ve video bağlantıları destekleniyor; "
+    "fotoğraf, karusel, yaş/bölge kısıtlı içerikler ve gizli hesaplar indirilemiyor."
 )
 
 
@@ -67,14 +66,14 @@ async def send_tg_video(chat_id: int | str, file_path: str, caption: str = "") -
             return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
+def build_ydl_opts(out_dir: str, max_duration: int, cookie_path: Optional[str]) -> Dict[str, Any]:
     def duration_filter(info: Dict[str, Any], *, incomplete: bool) -> Optional[str]:
         dur = info.get("duration")
         if dur and dur > max_duration:
             return f"Video süresi {max_duration} saniyeden uzun."
         return None
 
-    return {
+    opts: Dict[str, Any] = {
         "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
         "format": "bv*+ba/b",
         "merge_output_format": "mp4",
@@ -84,10 +83,19 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
         "match_filter": duration_filter,
         "http_headers": build_headers(),
     }
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    return opts
 
 
 def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, Any]:
-    opts = build_ydl_opts(out_dir, max_duration)
+    cookie_path: Optional[str] = None
+    if INSTAGRAM_COOKIES_TEXT:
+        cookie_path = os.path.join(out_dir, "cookies.txt")
+        with open(cookie_path, "w", encoding="utf-8") as cf:
+            cf.write(INSTAGRAM_COOKIES_TEXT)
+
+    opts = build_ydl_opts(out_dir, max_duration, cookie_path)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if not info:
@@ -108,17 +116,17 @@ def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, 
             return {"ok": False, "reason": "file_missing"}
 
         size = os.path.getsize(filepath)
-        if size > MAX_FILE_BYTES:
-            return {"ok": False, "reason": "too_large_config", "size": size}
-        if size > TG_DIRECT_UPLOAD_LIMIT:
-            return {"ok": False, "reason": "too_large_telegram", "size": size}
-
         return {"ok": True, "path": filepath, "title": info.get("title") or "", "size": size}
 
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
-    return {"ok": True, "platform": "instagram", "max_file_bytes": MAX_FILE_BYTES}
+    return {
+        "ok": True,
+        "platform": "instagram",
+        "cookies_enabled": bool(INSTAGRAM_COOKIES_TEXT),
+        "file_size_limit_removed": True,
+    }
 
 
 @app.post("/download-video")
@@ -149,20 +157,14 @@ async def download_video(request: Request) -> JSONResponse:
             sent = await send_tg_video(chat_id, result["path"], result.get("title", ""))
             if sent:
                 return JSONResponse({"ok": True, "type": "video", "size": result.get("size", 0)})
-            await send_tg_message(chat_id, "Video Telegram'a yüklenemedi. Lütfen tekrar dene.")
-            return JSONResponse({"ok": False, "error": "send_video_failed"}, status_code=500)
-
-        reason = result.get("reason", "download_failed")
-        if reason in ("too_large_telegram", "too_large_config"):
-            size_mb = round((result.get("size", 0)) / (1024 * 1024), 1)
             await send_tg_message(
                 chat_id,
-                f"Video boyutu ({size_mb} MB) izin verilen 50 MB sınırını aştığı için gönderilemedi.",
+                "Video indirildi ama Telegram'a yüklenemedi (büyük dosya veya geçici yükleme hatası olabilir).",
             )
-            return JSONResponse({"ok": False, "error": "too_large"})
+            return JSONResponse({"ok": False, "error": "send_video_failed"}, status_code=500)
 
         await send_tg_message(chat_id, NO_MEDIA_MESSAGE)
-        return JSONResponse({"ok": False, "error": reason})
+        return JSONResponse({"ok": False, "error": result.get("reason", "download_failed")})
 
     except yt_dlp.utils.DownloadError as e:
         err_text = str(e)
