@@ -162,6 +162,12 @@ async def download_video(request: Request) -> JSONResponse:
         ):
             await send_tg_message(chat_id, NO_MEDIA_MESSAGE)
             return JSONResponse({"ok": False, "error": "no_video_formats"})
+        if "status code 0" in err_text or "impersonate" in err_text:
+            await send_tg_message(
+                chat_id,
+                "Platform bu sunucudan bağlantıyı kesti (geçici erişim/IP engeli). Bir süre sonra tekrar dene.",
+            )
+            return JSONResponse({"ok": False, "error": "blocked_or_network"})
         if "saniyeden uzun" in err_text:
             await send_tg_message(chat_id, "Video süresi izin verilen sınırın üzerinde.")
             return JSONResponse({"ok": False, "error": "duration_exceeded"})
