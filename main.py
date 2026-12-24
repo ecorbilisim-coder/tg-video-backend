@@ -223,33 +223,51 @@ def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, 
 
 def extract_images_fallback(url: str) -> List[str]:
     headers = build_headers()
-    html = ""
+    found: List[str] = []
 
     try:
-        with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
-            r = client.get(url)
-            if r.status_code == 200:
-                html = r.text
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": False,
+            "http_headers": headers,
+            "extractor_args": {"instagram": {"skip": ["dash"]}},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if isinstance(info, dict):
+                entries = info.get("entries") or [info]
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    thumbs = item.get("thumbnails") or []
+                    best_thumb = None
+                    best_area = -1
+                    for t in thumbs:
+                        t_url = t.get("url")
+                        if not isinstance(t_url, str) or not t_url.startswith("http"):
+                            continue
+                        w = t.get("width") or 0
+                        h = t.get("height") or 0
+                        area = w * h
+                        if area > best_area:
+                            best_area = area
+                            best_thumb = t_url
+                    if best_thumb and best_thumb not in found:
+                        found.append(best_thumb)
+                    elif isinstance(item.get("thumbnail"), str) and item["thumbnail"].startswith("http"):
+                        if item["thumbnail"] not in found:
+                            found.append(item["thumbnail"])
     except Exception:
-        html = ""
-
-    found = _pick_best_image_urls(html, limit=10) if html else []
+        pass
 
     if not found:
         try:
-            with yt_dlp.YoutubeDL(
-                {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "skip_download": True,
-                    "http_headers": headers,
-                }
-            ) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if isinstance(info, dict):
-                    thumb = info.get("thumbnail")
-                    if isinstance(thumb, str) and thumb.startswith("http"):
-                        found.append(thumb)
+            with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
+                r = client.get(url)
+                if r.status_code == 200:
+                    found = _pick_best_image_urls(r.text, limit=10)
         except Exception:
             pass
 
