@@ -18,13 +18,39 @@ INSTAGRAM_COOKIE = os.getenv("INSTAGRAM_COOKIE", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "900"))
 AS_DOCUMENT_DEFAULT = os.getenv("AS_DOCUMENT", "false").strip().lower() in ("1", "true", "yes")
 MAX_FILE_BYTES = 50 * 1024 * 1024
+COOKIE_FILE_PATH = "/tmp/ig_cookies.txt"
 
 
 def tg_api_url(method: str) -> str:
     return f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
 
-def build_headers() -> Dict[str, str]:
+def ensure_cookie_file() -> Optional[str]:
+    if not INSTAGRAM_COOKIE:
+        return None
+    if INSTAGRAM_COOKIE.lstrip().startswith("# Netscape HTTP Cookie File"):
+        with open(COOKIE_FILE_PATH, "w", encoding="utf-8") as f:
+            f.write(INSTAGRAM_COOKIE)
+        return COOKIE_FILE_PATH
+
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in INSTAGRAM_COOKIE.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if name:
+            lines.append(f".instagram.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{val}")
+    if len(lines) == 1:
+        return None
+    with open(COOKIE_FILE_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return COOKIE_FILE_PATH
+
+
+def build_headers(include_cookie: bool = False) -> Dict[str, str]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -32,7 +58,7 @@ def build_headers() -> Dict[str, str]:
         ),
         "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
     }
-    if INSTAGRAM_COOKIE:
+    if include_cookie and INSTAGRAM_COOKIE:
         headers["Cookie"] = INSTAGRAM_COOKIE
     return headers
 
@@ -115,7 +141,7 @@ async def send_tg_photo_urls(
         return False
 
     urls = image_urls[:10]
-    headers = build_headers()
+    headers = build_headers(include_cookie=True)
     downloaded: List[Tuple[str, bytes]] = []
 
     async with httpx.AsyncClient(timeout=40, follow_redirects=True, headers=headers) as client:
@@ -180,7 +206,7 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
             return f"Video süresi {max_duration} saniyeden uzun."
         return None
 
-    return {
+    opts: Dict[str, Any] = {
         "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
         "format": "best[ext=mp4][filesize<=50M]/best[filesize<=50M]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
         "merge_output_format": "mp4",
@@ -188,9 +214,13 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "match_filter": duration_filter,
-        "http_headers": build_headers(),
+        "http_headers": build_headers(include_cookie=False),
         "extractor_args": {"instagram": {"skip": ["dash"]}},
     }
+    cookie_path = ensure_cookie_file()
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    return opts
 
 
 def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, Any]:
@@ -222,54 +252,27 @@ def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, 
 
 
 def extract_images_fallback(url: str) -> List[str]:
-    headers = build_headers()
+    headers = build_headers(include_cookie=True)
+    targets = [url]
+
+    shortcode_match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    if shortcode_match:
+        code = shortcode_match.group(1)
+        targets.insert(0, f"https://www.instagram.com/p/{code}/embed/")
+
     found: List[str] = []
-
-    try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "extract_flat": False,
-            "http_headers": headers,
-            "extractor_args": {"instagram": {"skip": ["dash"]}},
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if isinstance(info, dict):
-                entries = info.get("entries") or [info]
-                for item in entries:
-                    if not isinstance(item, dict):
-                        continue
-                    thumbs = item.get("thumbnails") or []
-                    best_thumb = None
-                    best_area = -1
-                    for t in thumbs:
-                        t_url = t.get("url")
-                        if not isinstance(t_url, str) or not t_url.startswith("http"):
-                            continue
-                        w = t.get("width") or 0
-                        h = t.get("height") or 0
-                        area = w * h
-                        if area > best_area:
-                            best_area = area
-                            best_thumb = t_url
-                    if best_thumb and best_thumb not in found:
-                        found.append(best_thumb)
-                    elif isinstance(item.get("thumbnail"), str) and item["thumbnail"].startswith("http"):
-                        if item["thumbnail"] not in found:
-                            found.append(item["thumbnail"])
-    except Exception:
-        pass
-
-    if not found:
-        try:
-            with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
-                r = client.get(url)
-                if r.status_code == 200:
-                    found = _pick_best_image_urls(r.text, limit=10)
-        except Exception:
-            pass
+    with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
+        for target in targets:
+            try:
+                r = client.get(target)
+                if r.status_code == 200 and r.text:
+                    for u in _pick_best_image_urls(r.text, limit=10):
+                        if u not in found:
+                            found.append(u)
+                            if len(found) >= 10:
+                                return found
+            except Exception:
+                continue
 
     return found[:10]
 
