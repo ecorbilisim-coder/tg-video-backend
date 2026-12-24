@@ -1,5 +1,4 @@
 fastapi
 uvicorn[standard]
 yt-dlp[default]
-curl-cffi
 httpx
