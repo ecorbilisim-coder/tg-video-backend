@@ -1,247 +1,228 @@
-import json
 import os
-import subprocess
-import uuid
-from urllib.parse import urlparse
+import re
+import tempfile
+import shutil
+from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
+
 import httpx
 import yt_dlp
-from fastapi import FastAPI, BackgroundTasks
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 app = FastAPI()
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-MAX_DURATION_DEFAULT = 900  # 15 dakika = 900 saniye
-
-ALLOWED_DOMAINS = (
-    "instagram.com",
-    "www.instagram.com",
-    "m.instagram.com",
-    "tiktok.com",
-    "www.tiktok.com",
-    "m.tiktok.com",
-    "vm.tiktok.com",
-    "vt.tiktok.com",
-)
-
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+INSTAGRAM_COOKIE = os.getenv("INSTAGRAM_COOKIE", "").strip()
+MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "900"))
+MAX_FILE_BYTES = 50 * 1024 * 1024
 
 
-def is_allowed_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url.strip())
-        if parsed.scheme not in ("http", "https"):
-            return False
-        host = (parsed.hostname or "").lower()
-        return any(host == d or host.endswith(f".{d}") for d in ALLOWED_DOMAINS)
-    except Exception:
-        return False
+def tg_api_url(method: str) -> str:
+    return f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
 
-async def send_text(chat_id: int, text: str):
-    async with httpx.AsyncClient(timeout=30) as client:
+async def send_tg_message(chat_id: int | str, text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    async with httpx.AsyncClient(timeout=20) as client:
         await client.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
+            tg_api_url("sendMessage"),
+            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
         )
 
 
-def get_video_dimensions(file_path: str) -> tuple[int | None, int | None]:
-    try:
-        cmd = [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "json",
-            file_path,
-        ]
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
-        data = json.loads(out)
-        streams = data.get("streams") or []
-        if streams:
-            w = streams[0].get("width")
-            h = streams[0].get("height")
-            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
-                return w, h
-    except Exception:
-        pass
-    return None, None
+async def send_tg_video(chat_id: int | str, file_path: str, caption: str = "") -> bool:
+    if not BOT_TOKEN:
+        return False
+    async with httpx.AsyncClient(timeout=180) as client:
+        with open(file_path, "rb") as f:
+            files = {"video": (os.path.basename(file_path), f, "video/mp4")}
+            data = {"chat_id": str(chat_id), "supports_streaming": "true"}
+            if caption:
+                data["caption"] = caption[:1024]
+            resp = await client.post(tg_api_url("sendVideo"), data=data, files=files)
+            return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-def fast_remux(input_path: str) -> str:
-    base, _ = os.path.splitext(input_path)
-    out_path = f"{base}_ready.mp4"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        input_path,
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        out_path,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0 and os.path.exists(out_path):
-        return out_path
-    return input_path
+async def send_tg_photo_urls(chat_id: int | str, image_urls: List[str]) -> bool:
+    if not BOT_TOKEN or not image_urls:
+        return False
 
-
-def find_downloaded_file(ydl: yt_dlp.YoutubeDL, info: dict, job_id: str) -> str | None:
-    candidates = []
-    try:
-        prep = ydl.prepare_filename(info)
-        if prep:
-            candidates.append(prep)
-            base, _ = os.path.splitext(prep)
-            candidates.append(f"{base}.mp4")
-    except Exception:
-        pass
-
-    candidates.append(f"downloads/{job_id}.mp4")
-
-    for c in candidates:
-        if c and os.path.exists(c):
-            return c
-
-    if os.path.exists("downloads"):
-        for fname in os.listdir("downloads"):
-            if fname.startswith(job_id):
-                return os.path.join("downloads", fname)
-    return None
-
-
-def process_media_sync(url: str, max_duration: int) -> tuple[bool, str, str]:
-    os.makedirs("downloads", exist_ok=True)
-    job_id = uuid.uuid4().hex[:10]
-    outtmpl = f"downloads/{job_id}.%(ext)s"
-
-    info_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(info_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    duration = info.get("duration")
-    if duration is not None and duration > max_duration:
-        return False, f"Video süresi ({duration // 60} dk) 15 dakika sınırını aşıyor.", ""
-
-    dl_opts = {
-        "format": "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
-        "outtmpl": outtmpl,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "merge_output_format": "mp4",
-    }
-    with yt_dlp.YoutubeDL(dl_opts) as ydl:
-        downloaded_info = ydl.extract_info(url, download=True)
-        file_path = find_downloaded_file(ydl, downloaded_info, job_id)
-
-    if not file_path or not os.path.exists(file_path):
-        return False, "Medya dosyası indirilemedi.", ""
-
-    _, ext = os.path.splitext(file_path)
-    if ext.lower() in IMAGE_EXTENSIONS:
-        return True, "image", file_path
-
-    return True, "video", file_path
-
-
-async def run_job(chat_id: int, url: str, max_duration: int):
-    raw_path = None
-    ready_path = None
-    try:
-        if not is_allowed_url(url):
-            await send_text(chat_id, "Yalnızca Instagram ve TikTok bağlantıları desteklenmektedir.")
-            return
-
-        ok, media_type_or_msg, result_path = process_media_sync(url, max_duration)
-        if not ok:
-            await send_text(chat_id, media_type_or_msg)
-            return
-
-        raw_path = result_path
-
-        if media_type_or_msg == "image":
-            file_size_mb = os.path.getsize(raw_path) / (1024 * 1024)
-            if file_size_mb > 10:
-                await send_text(
-                    chat_id,
-                    f"Görsel boyutu ({file_size_mb:.1f} MB) Telegram fotoğraf sınırını aşıyor.",
-                )
-                return
-
-            async with httpx.AsyncClient(timeout=120) as client:
-                with open(raw_path, "rb") as f:
-                    resp = await client.post(
-                        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                        data={"chat_id": str(chat_id)},
-                        files={"photo": (os.path.basename(raw_path), f)},
-                    )
-            if resp.status_code != 200:
-                await send_text(chat_id, f"Görsel Telegram'a gönderilemedi: {resp.text[:200]}")
-            return
-
-        ready_path = fast_remux(raw_path)
-        file_size_mb = os.path.getsize(ready_path) / (1024 * 1024)
-        if file_size_mb > 50:
-            await send_text(
-                chat_id,
-                f"Video boyutu ({file_size_mb:.1f} MB) standart Telegram Bot API sınırını (50 MB) aşıyor.",
+    urls = image_urls[:10]
+    async with httpx.AsyncClient(timeout=60) as client:
+        if len(urls) == 1:
+            resp = await client.post(
+                tg_api_url("sendPhoto"),
+                json={"chat_id": chat_id, "photo": urls[0]},
             )
-            return
+            return resp.status_code == 200 and resp.json().get("ok", False)
 
-        width, height = get_video_dimensions(ready_path)
-        form_data = {
-            "chat_id": str(chat_id),
-            "supports_streaming": "true",
-        }
-        if width and height:
-            form_data["width"] = str(width)
-            form_data["height"] = str(height)
-
-        async with httpx.AsyncClient(timeout=180) as client:
-            with open(ready_path, "rb") as f:
-                resp = await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
-                    data=form_data,
-                    files={"video": (os.path.basename(ready_path), f, "video/mp4")},
-                )
-        if resp.status_code != 200:
-            await send_text(chat_id, f"Video Telegram'a gönderilemedi: {resp.text[:200]}")
-
-    except Exception as e:
-        await send_text(chat_id, f"Hata: {str(e)[:250]}")
-    finally:
-        for p in {raw_path, ready_path}:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        media = [{"type": "photo", "media": u} for u in urls]
+        resp = await client.post(
+            tg_api_url("sendMediaGroup"),
+            json={"chat_id": chat_id, "media": media},
+        )
+        return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-@app.post("/download-video")
-async def download_video(payload: dict, background_tasks: BackgroundTasks):
-    chat_id = payload.get("chat_id")
-    url = payload.get("url")
-    max_duration = int(payload.get("max_duration_seconds", MAX_DURATION_DEFAULT))
+def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        ),
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if INSTAGRAM_COOKIE:
+        headers["Cookie"] = INSTAGRAM_COOKIE
 
-    if not chat_id or not url:
-        return {"ok": False, "error": "chat_id ve url gerekli"}
+    def duration_filter(info: Dict[str, Any], *, incomplete: bool) -> Optional[str]:
+        dur = info.get("duration")
+        if dur and dur > max_duration:
+            return f"Video süresi {max_duration} saniyeden uzun."
+        return None
 
-    background_tasks.add_task(run_job, int(chat_id), str(url), max_duration)
+    return {
+        "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
+        "format": "best[ext=mp4][filesize<=50M]/best[filesize<=50M]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "match_filter": duration_filter,
+        "http_headers": headers,
+        "extractor_args": {"instagram": {"skip": ["dash"]}},
+    }
+
+
+def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, Any]:
+    opts = build_ydl_opts(out_dir, max_duration)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if not info:
+            return {"ok": False, "reason": "no_info"}
+
+        if "entries" in info and info["entries"]:
+            info = next((e for e in info["entries"] if e), info)
+
+        filepath = ydl.prepare_filename(info)
+        if not os.path.exists(filepath):
+            base, _ = os.path.splitext(filepath)
+            for ext in (".mp4", ".mkv", ".webm", ".mov"):
+                if os.path.exists(base + ext):
+                    filepath = base + ext
+                    break
+
+        if not os.path.exists(filepath):
+            return {"ok": False, "reason": "file_missing"}
+
+        size = os.path.getsize(filepath)
+        if size > MAX_FILE_BYTES:
+            return {"ok": False, "reason": "too_large"}
+
+        return {"ok": True, "path": filepath, "title": info.get("title") or ""}
+
+
+def extract_images_fallback(url: str) -> List[str]:
+    found: List[str] = []
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        ),
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if INSTAGRAM_COOKIE:
+        headers["Cookie"] = INSTAGRAM_COOKIE
+
+    try:
+        with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
+            r = client.get(url)
+            html = r.text if r.status_code == 200 else ""
+    except Exception:
+        html = ""
+
+    if html:
+        for m in re.findall(r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I):
+            clean = unquote(m).replace("&amp;", "&")
+            if clean.startswith("http") and clean not in found:
+                found.append(clean)
+
+        for m in re.findall(r'"display_url"\s*:\s*"([^"]+)"', html):
+            clean = m.replace("\\u0026", "&").replace("\\/", "/")
+            if clean.startswith("http") and clean not in found:
+                found.append(clean)
+
+    # yt-dlp metadata içindeki thumbnail fallback
+    if not found:
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "http_headers": headers}) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if isinstance(info, dict):
+                    thumb = info.get("thumbnail")
+                    if isinstance(thumb, str) and thumb.startswith("http"):
+                        found.append(thumb)
+        except Exception:
+            pass
+
+    return found[:10]
+
+
+@app.get("/health")
+async def health() -> Dict[str, Any]:
     return {"ok": True}
 
 
-@app.get("/")
-def health():
-    return {"status": "ok"}
+@app.post("/download-video")
+async def download_video(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+
+    chat_id = payload.get("chat_id")
+    url = (payload.get("url") or "").strip()
+    allow_images = bool(payload.get("allow_images", True))
+    max_duration = int(payload.get("max_duration_seconds") or MAX_DURATION_DEFAULT)
+
+    if not chat_id or not url:
+        return JSONResponse({"ok": False, "error": "missing_params"}, status_code=400)
+
+    tmp_dir = tempfile.mkdtemp(prefix="tgdl_")
+    try:
+        result = download_video_sync(url, tmp_dir, max_duration)
+        if result.get("ok"):
+            sent = await send_tg_video(chat_id, result["path"], result.get("title", ""))
+            if sent:
+                return JSONResponse({"ok": True, "type": "video"})
+            await send_tg_message(chat_id, "Video Telegram'a yüklenemedi.")
+            return JSONResponse({"ok": False, "error": "send_video_failed"}, status_code=500)
+
+        reason = result.get("reason", "download_failed")
+        if reason == "too_large":
+            await send_tg_message(chat_id, "Dosya 50 MB sınırını aştığı için gönderilemedi.")
+            return JSONResponse({"ok": False, "error": "too_large"})
+
+    except yt_dlp.utils.DownloadError as e:
+        err_text = str(e)
+        no_video = "No video formats found" in err_text or "Requested format is not available" in err_text
+
+        if no_video and allow_images:
+            images = extract_images_fallback(url)
+            if images and await send_tg_photo_urls(chat_id, images):
+                return JSONResponse({"ok": True, "type": "images", "count": len(images)})
+
+            await send_tg_message(
+                chat_id,
+                "Bu gönderide indirilebilir video bulunamadı; fotoğraf veya gizli/giriş gerektiren gönderi olabilir."
+            )
+            return JSONResponse({"ok": False, "error": "no_video_formats"})
+
+        await send_tg_message(chat_id, "İçerik indirilemedi. Bağlantı özel veya kısıtlı olabilir.")
+        return JSONResponse({"ok": False, "error": "download_error"})
+    except Exception:
+        await send_tg_message(chat_id, "İndirme sırasında beklenmeyen bir hata oluştu.")
+        return JSONResponse({"ok": False, "error": "internal_error"}, status_code=500)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
