@@ -1,8 +1,9 @@
+import json
 import os
 import re
-import tempfile
 import shutil
-from typing import Any, Dict, List, Optional
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 import httpx
@@ -15,11 +16,25 @@ app = FastAPI()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 INSTAGRAM_COOKIE = os.getenv("INSTAGRAM_COOKIE", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "900"))
+AS_DOCUMENT_DEFAULT = os.getenv("AS_DOCUMENT", "false").strip().lower() in ("1", "true", "yes")
 MAX_FILE_BYTES = 50 * 1024 * 1024
 
 
 def tg_api_url(method: str) -> str:
     return f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+
+
+def build_headers() -> Dict[str, str]:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        ),
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    if INSTAGRAM_COOKIE:
+        headers["Cookie"] = INSTAGRAM_COOKIE
+    return headers
 
 
 async def send_tg_message(chat_id: int | str, text: str) -> None:
@@ -45,38 +60,120 @@ async def send_tg_video(chat_id: int | str, file_path: str, caption: str = "") -
             return resp.status_code == 200 and resp.json().get("ok", False)
 
 
-async def send_tg_photo_urls(chat_id: int | str, image_urls: List[str]) -> bool:
+def _pick_best_image_urls(html: str, limit: int = 10) -> List[str]:
+    candidates: List[Tuple[int, str]] = []
+
+    def add_candidate(raw_url: str, score: int) -> None:
+        clean = (
+            unquote(raw_url)
+            .replace("&amp;", "&")
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .strip()
+        )
+        if not clean.startswith("http"):
+            return
+        lower = clean.lower()
+        if any(bad in lower for bad in ("s150x150", "s320x320", "150x150", "profile_pic")):
+            score -= 50
+        if any(good in lower for good in ("1080x1350", "1080x1080", "1080x1920", "orig")):
+            score += 30
+        candidates.append((score, clean))
+
+    for m in re.findall(r'"display_url"\s*:\s*"([^"]+)"', html):
+        add_candidate(m, 40)
+
+    for m in re.findall(
+        r'"url"\s*:\s*"(https?[^"]*(?:cdninstagram|fbcdn|tiktokcdn)[^"]+)"',
+        html,
+    ):
+        add_candidate(m, 25)
+
+    for m in re.findall(
+        r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    ):
+        add_candidate(m, 10)
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    result: List[str] = []
+    for _, u in candidates:
+        if u not in result:
+            result.append(u)
+        if len(result) >= limit:
+            break
+    return result
+
+
+async def send_tg_photo_urls(
+    chat_id: int | str,
+    image_urls: List[str],
+    as_document: bool = False,
+) -> bool:
     if not BOT_TOKEN or not image_urls:
         return False
 
     urls = image_urls[:10]
-    async with httpx.AsyncClient(timeout=60) as client:
-        if len(urls) == 1:
+    headers = build_headers()
+    downloaded: List[Tuple[str, bytes]] = []
+
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True, headers=headers) as client:
+        for i, u in enumerate(urls):
+            try:
+                r = await client.get(u)
+                ctype = (r.headers.get("content-type") or "").lower()
+                if (
+                    r.status_code == 200
+                    and len(r.content) > 5_000
+                    and len(r.content) <= MAX_FILE_BYTES
+                    and ("image" in ctype or "octet-stream" in ctype)
+                ):
+                    ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+                    downloaded.append((f"photo_{i + 1}{ext}", r.content))
+            except Exception:
+                continue
+
+        if not downloaded:
+            return False
+
+        if as_document:
+            ok_any = False
+            for fname, content in downloaded:
+                resp = await client.post(
+                    tg_api_url("sendDocument"),
+                    data={"chat_id": str(chat_id)},
+                    files={"document": (fname, content)},
+                )
+                if resp.status_code == 200 and resp.json().get("ok", False):
+                    ok_any = True
+            return ok_any
+
+        if len(downloaded) == 1:
+            fname, content = downloaded[0]
             resp = await client.post(
                 tg_api_url("sendPhoto"),
-                json={"chat_id": chat_id, "photo": urls[0]},
+                data={"chat_id": str(chat_id)},
+                files={"photo": (fname, content)},
             )
             return resp.status_code == 200 and resp.json().get("ok", False)
 
-        media = [{"type": "photo", "media": u} for u in urls]
+        files: Dict[str, Tuple[str, bytes]] = {}
+        media: List[Dict[str, str]] = []
+        for idx, (fname, content) in enumerate(downloaded):
+            field = f"file{idx}"
+            files[field] = (fname, content)
+            media.append({"type": "photo", "media": f"attach://{field}"})
+
         resp = await client.post(
             tg_api_url("sendMediaGroup"),
-            json={"chat_id": chat_id, "media": media},
+            data={"chat_id": str(chat_id), "media": json.dumps(media)},
+            files=files,
         )
         return resp.status_code == 200 and resp.json().get("ok", False)
 
 
 def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-        ),
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
-    if INSTAGRAM_COOKIE:
-        headers["Cookie"] = INSTAGRAM_COOKIE
-
     def duration_filter(info: Dict[str, Any], *, incomplete: bool) -> Optional[str]:
         dur = info.get("duration")
         if dur and dur > max_duration:
@@ -91,7 +188,7 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "match_filter": duration_filter,
-        "http_headers": headers,
+        "http_headers": build_headers(),
         "extractor_args": {"instagram": {"skip": ["dash"]}},
     }
 
@@ -125,39 +222,29 @@ def download_video_sync(url: str, out_dir: str, max_duration: int) -> Dict[str, 
 
 
 def extract_images_fallback(url: str) -> List[str]:
-    found: List[str] = []
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-        ),
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
-    if INSTAGRAM_COOKIE:
-        headers["Cookie"] = INSTAGRAM_COOKIE
+    headers = build_headers()
+    html = ""
 
     try:
         with httpx.Client(timeout=25, follow_redirects=True, headers=headers) as client:
             r = client.get(url)
-            html = r.text if r.status_code == 200 else ""
+            if r.status_code == 200:
+                html = r.text
     except Exception:
         html = ""
 
-    if html:
-        for m in re.findall(r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html, re.I):
-            clean = unquote(m).replace("&amp;", "&")
-            if clean.startswith("http") and clean not in found:
-                found.append(clean)
+    found = _pick_best_image_urls(html, limit=10) if html else []
 
-        for m in re.findall(r'"display_url"\s*:\s*"([^"]+)"', html):
-            clean = m.replace("\\u0026", "&").replace("\\/", "/")
-            if clean.startswith("http") and clean not in found:
-                found.append(clean)
-
-    # yt-dlp metadata içindeki thumbnail fallback
     if not found:
         try:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "http_headers": headers}) as ydl:
+            with yt_dlp.YoutubeDL(
+                {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "http_headers": headers,
+                }
+            ) as ydl:
                 info = ydl.extract_info(url, download=False)
                 if isinstance(info, dict):
                     thumb = info.get("thumbnail")
@@ -184,6 +271,7 @@ async def download_video(request: Request) -> JSONResponse:
     chat_id = payload.get("chat_id")
     url = (payload.get("url") or "").strip()
     allow_images = bool(payload.get("allow_images", True))
+    as_document = bool(payload.get("as_document", AS_DOCUMENT_DEFAULT))
     max_duration = int(payload.get("max_duration_seconds") or MAX_DURATION_DEFAULT)
 
     if not chat_id or not url:
@@ -210,12 +298,12 @@ async def download_video(request: Request) -> JSONResponse:
 
         if no_video and allow_images:
             images = extract_images_fallback(url)
-            if images and await send_tg_photo_urls(chat_id, images):
+            if images and await send_tg_photo_urls(chat_id, images, as_document=as_document):
                 return JSONResponse({"ok": True, "type": "images", "count": len(images)})
 
             await send_tg_message(
                 chat_id,
-                "Bu gönderide indirilebilir video bulunamadı; fotoğraf veya gizli/giriş gerektiren gönderi olabilir."
+                "Bu gönderide indirilebilir video bulunamadı; fotoğraf veya gizli/giriş gerektiren gönderi olabilir.",
             )
             return JSONResponse({"ok": False, "error": "no_video_formats"})
 
