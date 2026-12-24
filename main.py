@@ -12,7 +12,7 @@ app = FastAPI()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "1800"))
-MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(2048 * 1024 * 1024)))
+MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(50 * 1024 * 1024)))
 TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 * 1024)))
 
 NO_MEDIA_MESSAGE = (
@@ -137,16 +137,13 @@ async def download_video(request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "error": "send_video_failed"}, status_code=500)
 
         reason = result.get("reason", "download_failed")
-        if reason == "too_large_telegram":
+        if reason in ("too_large_telegram", "too_large_config"):
             size_mb = round((result.get("size", 0)) / (1024 * 1024), 1)
             await send_tg_message(
                 chat_id,
-                f"Video indirildi ({size_mb} MB) ancak Telegram Bot API doğrudan gönderim sınırını (50 MB) aştığı için iletilemedi.",
+                f"Video boyutu ({size_mb} MB) izin verilen 50 MB sınırını aştığı için gönderilemedi.",
             )
-            return JSONResponse({"ok": False, "error": "too_large_telegram"})
-        if reason == "too_large_config":
-            await send_tg_message(chat_id, "Video yapılandırılan boyut sınırını aştığı için indirilemedi.")
-            return JSONResponse({"ok": False, "error": "too_large_config"})
+            return JSONResponse({"ok": False, "error": "too_large"})
 
         await send_tg_message(chat_id, NO_MEDIA_MESSAGE)
         return JSONResponse({"ok": False, "error": reason})
