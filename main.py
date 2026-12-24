@@ -17,7 +17,8 @@ TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 *
 
 NO_MEDIA_MESSAGE = (
     "Bu Instagram bağlantısında indirilebilir bir video bulunamadı veya erişim verilmedi. "
-    "Yalnızca açık Reels ve video gönderileri destekleniyor; fotoğraf, karusel ve gizli hesaplar indirilemiyor."
+    "Şu an yalnızca açık Instagram Reels ve video bağlantıları destekleniyor; "
+    "fotoğraf, karusel ve gizli hesaplar indirilemiyor."
 )
 
 
