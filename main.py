@@ -12,7 +12,6 @@ app = FastAPI()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MAX_DURATION_DEFAULT = int(os.getenv("MAX_DURATION_SECONDS", "1800"))
-# Yüksek boyut sınırı (varsayılan 2 GB). Telegram Bot API doğrudan yükleme limiti pratikte ~50 MB'tır.
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(2048 * 1024 * 1024)))
 TG_DIRECT_UPLOAD_LIMIT = int(os.getenv("TG_DIRECT_UPLOAD_LIMIT", str(50 * 1024 * 1024)))
 
@@ -68,14 +67,13 @@ def build_ydl_opts(out_dir: str, max_duration: int) -> Dict[str, Any]:
 
     return {
         "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": "bv*+ba/b",
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "match_filter": duration_filter,
         "http_headers": build_headers(),
-        "extractor_args": {"instagram": {"skip": ["dash"]}},
     }
 
 
@@ -155,13 +153,18 @@ async def download_video(request: Request) -> JSONResponse:
 
     except yt_dlp.utils.DownloadError as e:
         err_text = str(e)
+        print(f"[yt-dlp DownloadError] {err_text}")
         if "No video formats found" in err_text or "Requested format is not available" in err_text:
             await send_tg_message(chat_id, NO_MEDIA_MESSAGE)
             return JSONResponse({"ok": False, "error": "no_video_formats"})
+        if "saniyeden uzun" in err_text:
+            await send_tg_message(chat_id, "Video süresi izin verilen sınırın üzerinde.")
+            return JSONResponse({"ok": False, "error": "duration_exceeded"})
 
         await send_tg_message(chat_id, "Video indirilemedi. Bağlantı özel, süresi uzun veya kısıtlı olabilir.")
         return JSONResponse({"ok": False, "error": "download_error"})
-    except Exception:
+    except Exception as e:
+        print(f"[internal_error] {e}")
         await send_tg_message(chat_id, "İndirme sırasında beklenmeyen bir hata oluştu.")
         return JSONResponse({"ok": False, "error": "internal_error"}, status_code=500)
     finally:
